@@ -1,0 +1,5 @@
+Relational Database Management Systems (RDBMS) like MySQL store data in structured tables with rows and columns.
+Database queries are written using Structured Query Language (SQL) to create, read, update, and delete records.
+Indexes on database tables significantly improve query lookup performance and search speed.
+ACID properties (Atomicity, Consistency, Isolation, Durability) guarantee reliable transactional processing in relational databases.
+Spring Data JPA translates Java objects into database tables and handles database connection pooling.

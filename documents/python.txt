@@ -1,0 +1,4 @@
+Python is a high-level dynamically typed programming language known for readability and concise syntax.
+Python is widely used in data science, machine learning, artificial intelligence, web scraping, and automation scripts.
+Popular Python web frameworks include Django, Flask, and FastAPI.
+Python includes extensive standard libraries for text tokenization, string processing, and mathematical calculations.

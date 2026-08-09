@@ -1,0 +1,5 @@
+Spring Boot is an open-source Java framework used to create microservices and standalone web applications.
+It simplifies application configuration using auto-configuration, dependency injection (DI), and Spring Beans.
+Spring MVC provides annotations like RestController, RequestMapping, GetMapping, and PostMapping to build clean REST APIs.
+Spring Data JPA integrates with relational databases like MySQL to perform object-relational mapping and database queries.
+Spring Boot applications are commonly deployed as executable JAR files containing embedded web servers like Tomcat.

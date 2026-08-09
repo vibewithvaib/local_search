@@ -1,0 +1,6 @@
+Java is a popular object-oriented programming language designed for building robust backend systems.
+It runs on the Java Virtual Machine (JVM), enabling platform independence across operating systems.
+Core Java features include Object-Oriented Programming (OOP) concepts like inheritance, encapsulation, polymorphism, and abstraction.
+Java provides powerful multithreading and concurrency utilities in the java.util.concurrent package such as ExecutorService, ThreadPoolExecutor, ConcurrentHashMap, and CompletableFuture.
+Memory management in Java is handled automatically by the Garbage Collector (GC).
+Developers use Java for enterprise applications, microservices, desktop apps, and high-concurrency search engines.
