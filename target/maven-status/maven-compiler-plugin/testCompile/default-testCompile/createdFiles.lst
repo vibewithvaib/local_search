@@ -1,7 +1,0 @@
-com\example\searchengine\search\TokenizerTest.class
-com\example\searchengine\integration\SearchEngineIntegrationTest.class
-com\example\searchengine\search\TfIdfCalculatorTest.class
-com\example\searchengine\search\CosineSimilarityCalculatorTest.class
-com\example\searchengine\service\BenchmarkTest.class
-com\example\searchengine\concurrency\MultithreadedIndexingTest.class
-com\example\searchengine\search\InvertedIndexTest.class
