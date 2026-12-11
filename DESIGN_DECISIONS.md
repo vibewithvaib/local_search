@@ -47,8 +47,9 @@ During document indexing, multiple worker threads concurrently parse text files,
 
 **Reasoning:**
 * **Lock-Free Read Operations**: `ConcurrentHashMap` uses fine-grained segment hashing and compare-and-swap (CAS) atomic operations, allowing concurrent reads without blocking writer threads.
-* **Atomic Compute Operations**: `computeIfAbsent()` allows worker threads to initialize term posting maps atomically without explicit `synchronized` blocks.
+* **Atomic Compute Operations**: `computeIfAbsent()` creates a term's posting list atomically, without an explicit `synchronized` block.
 * **Avoid Global Locking**: Standard `HashMap` with global synchronized methods would serialize worker thread access and destroy multithreaded performance gains.
+* **Thread-safe map, not thread-safe values**: a `ConcurrentHashMap` of mutable posting maps does not make those maps safe to read while they change. Posting lists are therefore `CopyOnWriteArrayList<Posting>` of immutable entries: readers iterate a stable snapshot, and a document's entry is replaced rather than mutated.
 
 ---
 
@@ -60,7 +61,8 @@ When indexing a directory containing hundreds or thousands of files, task execut
 **Reasoning:**
 * **Thread Reuse & Bounded Resources**: Creating `new Thread()` per document causes excessive context switching and memory allocation overhead. A fixed `ThreadPoolExecutor` caps concurrent thread allocation to available CPU cores (`Runtime.getRuntime().availableProcessors()`).
 * **Task Queue Management**: Unprocessed document indexing tasks wait cleanly in a `LinkedBlockingQueue` until worker threads become available.
-* **CallerRunsPolicy Backpressure**: Prevents memory overflow by throttling task submission when the task queue reaches maximum capacity.
+* **AbortPolicy**: a full queue surfaces a `RejectedExecutionException` to the submitter, which records that file as failed. `CallerRunsPolicy` was rejected because it would run indexing on the HTTP request thread, making submission synchronous and hiding overload instead of reporting it.
+* **One bean, explicit shutdown**: the pool is a singleton bean; `IndexingExecutorLifecycle` fails in-flight batches, calls `shutdown()`, waits a bounded time, then interrupts what is left.
 
 ---
 
@@ -96,3 +98,68 @@ The application must execute fast local search indexing and retrieval with minim
 * **Zero Network Latency**: Processing inverted index lookups in the same JVM process eliminates RPC overhead, serialization penalties, and network partition failure modes.
 * **Single Deployment Artifact**: A single runnable JAR contains all controllers, services, algorithms, thread pools, and persistence layers.
 * **Demonstrates Core Software Engineering**: Proves that clean architecture, concurrency design, and algorithmic selection create a performant system without unnecessary distributed system bloat.
+
+
+---
+
+### Decision 9 - Why batch-scoped staging?
+
+**Context & Requirements:**
+A submission of several files must be all-or-nothing: if one file fails, none of that batch may be
+searchable, and other batches must keep working.
+
+**Reasoning:**
+* **Publish once, at the end**: each task stages its own result (term frequencies, word count,
+  metadata) on the batch. Only when every file has succeeded does one step write the database rows and
+  append the postings.
+* **Nothing to undo**: a failed batch never touched shared state, so there is no rollback to get wrong
+  and no window in which a search can observe a half-published batch.
+* **Bounded scope**: the batch's staged data is discarded when it finishes, so memory does not grow
+  with indexing history.
+
+---
+
+### Decision 10 - Why is search visibility checked twice?
+
+**Context & Requirements:**
+"A document is searchable if and only if its batch is INDEXED" must hold while batches are being
+published and searched at the same time.
+
+**Reasoning:**
+* **Physical**: unpublished batches have no postings and no rows at all.
+* **Logical**: `SearchService` also checks `BatchRegistry.isBatchSearchable` for every candidate.
+* **Ordering**: publication happens before the batch flips to `INDEXED`, so a search that runs during
+  publication sees postings whose batch is still `PROCESSING` and skips them. A batch is never marked
+  `INDEXED` before its documents are in the index.
+* **Failure direction**: any race resolves towards hiding a document, never towards exposing one that
+  is not published.
+
+---
+
+### Decision 11 - Why true cosine similarity?
+
+**Context & Requirements:**
+Results must be ranked by similarity between the query vector and the document vector, independent of
+document length.
+
+**Reasoning:**
+* Dividing only by `||Q||` gives the projection of the document onto the query, which still rewards
+  longer documents that repeat a term.
+* `(Q . D) / (||Q|| * ||D||)` normalises both vectors, so a short precise document can outrank a long
+  one that mentions the term more often in absolute terms.
+* Document magnitudes are cached per index version, because a publication changes both the document set
+  and every IDF weight.
+
+---
+
+### Decision 12 - Why is the benchmark isolated?
+
+**Context & Requirements:**
+The benchmark compares throughput at 1, 2, 4 and 8 threads.
+
+**Reasoning:**
+* Comparing pool sizes requires more than one pool, so each run creates a short-lived
+  `ThreadPoolExecutor` and shuts it down in a `finally` block. Indexing requests never use those pools.
+* The original implementation cleared the live index and refilled it with benchmark data, which
+  silently replaced what users could search. The benchmark now builds into a throwaway `InvertedIndex`
+  and writes no metadata, so it is read-only with respect to application state.
