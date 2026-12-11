@@ -1,121 +1,186 @@
 package com.example.searchengine.search;
 
+import com.example.searchengine.batch.PublishedDocument;
 import org.springframework.stereotype.Component;
 
-import java.util.*;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * Thread-safe Inverted Index implementation using ConcurrentHashMap.
- * Supports concurrent updates from multiple worker threads without global locking.
+ * Application-scoped in-memory inverted index.
+ *
+ * <p>Structure: {@code term -> CopyOnWriteArrayList<Posting>}, where a {@link Posting} holds the
+ * document id and that document's term frequency. Posting lists are copy-on-write so searches can
+ * iterate them without locking while publication replaces or appends entries.</p>
+ *
+ * <p>Writes happen in one place: {@link #publishDocuments(Collection)} and
+ * {@link #removeDocument(Long)}. Both take a single publication lock, so a batch becomes visible as
+ * one step and a document is never half-present. Reads never take that lock.</p>
  */
 @Component
 public class InvertedIndex {
 
-    // Main inverted index mapping: term -> (docId -> termFrequency)
-    private final ConcurrentHashMap<String, ConcurrentHashMap<Long, Integer>> index = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CopyOnWriteArrayList<Posting>> index = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, DocumentStats> documents = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> fileNameToDocumentId = new ConcurrentHashMap<>();
 
-    // Map storing total word count for each document: docId -> wordCount
-    private final ConcurrentHashMap<Long, Integer> docWordCounts = new ConcurrentHashMap<>();
+    /** Serialises publication. Readers never acquire it. */
+    private final Object publicationLock = new Object();
 
-    // Map storing document file name for each document ID: docId -> fileName
-    private final ConcurrentHashMap<Long, String> docIdToFileName = new ConcurrentHashMap<>();
+    /** Bumped on every publication, so derived caches (document vector norms) can detect staleness. */
+    private volatile long version = 0L;
 
     /**
-     * Adds or updates a document in the inverted index safely across worker threads.
-     *
-     * @param docId           Database Document ID
-     * @param fileName        File name of document
-     * @param termFrequencies Map of token -> term frequency in document
-     * @param totalWordCount  Total words in document after tokenization
+     * Publishes a batch's documents: replaces any earlier postings for the same document id or the same
+     * file name, then registers the document statistics. All-or-nothing with respect to readers.
      */
-    public void addDocument(Long docId, String fileName, Map<String, Integer> termFrequencies, int totalWordCount) {
-        docWordCounts.put(docId, totalWordCount);
-        docIdToFileName.put(docId, fileName);
+    public void publishDocuments(Collection<PublishedDocument> documentsToPublish) {
+        synchronized (publicationLock) {
+            for (PublishedDocument document : documentsToPublish) {
+                Long previousId = fileNameToDocumentId.put(document.getFileName(), document.getDocumentId());
+                if (previousId != null && !previousId.equals(document.getDocumentId())) {
+                    removeDocumentLocked(previousId);
+                }
+                // Replacing an existing document: drop its old postings before adding the new ones.
+                removeDocumentLocked(document.getDocumentId());
 
-        for (Map.Entry<String, Integer> entry : termFrequencies.entrySet()) {
-            String term = entry.getKey();
-            Integer count = entry.getValue();
-
-            // Thread-safe map insertion using computeIfAbsent
-            index.computeIfAbsent(term, k -> new ConcurrentHashMap<>())
-                 .put(docId, count);
+                Set<String> terms = ConcurrentHashMap.newKeySet();
+                for (Map.Entry<String, Integer> entry : document.getTermFrequencies().entrySet()) {
+                    String term = entry.getKey();
+                    index.computeIfAbsent(term, key -> new CopyOnWriteArrayList<>())
+                            .add(new Posting(document.getDocumentId(), entry.getValue()));
+                    terms.add(term);
+                }
+                documents.put(document.getDocumentId(), new DocumentStats(
+                        document.getFileName(),
+                        document.getWordCount(),
+                        document.getBatchId(),
+                        document.getTermFrequencies(),
+                        terms
+                ));
+            }
+            version++;
         }
     }
 
-    /**
-     * Removes a document from the inverted index and cleans up postings.
-     *
-     * @param docId Document ID to remove
-     */
-    public void removeDocument(Long docId) {
-        docWordCounts.remove(docId);
-        docIdToFileName.remove(docId);
-
-        // Iterate over index entries and remove posting entries for docId
-        for (Iterator<Map.Entry<String, ConcurrentHashMap<Long, Integer>>> it = index.entrySet().iterator(); it.hasNext(); ) {
-            Map.Entry<String, ConcurrentHashMap<Long, Integer>> entry = it.next();
-            ConcurrentHashMap<Long, Integer> postings = entry.getValue();
-            postings.remove(docId);
-            if (postings.isEmpty()) {
-                it.remove();
+    /** Removes one document from the index and cleans up every posting that references it. */
+    public void removeDocument(Long documentId) {
+        synchronized (publicationLock) {
+            if (removeDocumentLocked(documentId)) {
+                version++;
             }
         }
     }
 
-    /**
-     * Retrieves posting map (docId -> termFrequency) for a given term.
-     */
-    public Map<Long, Integer> getPostingList(String term) {
-        ConcurrentHashMap<Long, Integer> postings = index.get(term);
-        if (postings == null) {
-            return Collections.emptyMap();
+    private boolean removeDocumentLocked(Long documentId) {
+        DocumentStats stats = documents.remove(documentId);
+        if (stats == null) {
+            return false;
         }
-        return Collections.unmodifiableMap(postings);
+        fileNameToDocumentId.remove(stats.getFileName(), documentId);
+        for (String term : stats.getTerms()) {
+            CopyOnWriteArrayList<Posting> postings = index.get(term);
+            if (postings == null) {
+                continue;
+            }
+            postings.remove(new Posting(documentId, 0));
+            if (postings.isEmpty()) {
+                index.remove(term, postings);
+            }
+        }
+        return true;
     }
 
     /**
-     * Returns the number of documents containing the term (Document Frequency).
+     * Returns the posting list for a term. The returned list is a live copy-on-write snapshot view:
+     * safe to iterate concurrently with publication, never to be modified by callers.
      */
-    public int getDocFreq(String term) {
-        ConcurrentHashMap<Long, Integer> postings = index.get(term);
+    public CopyOnWriteArrayList<Posting> getPostingList(String term) {
+        CopyOnWriteArrayList<Posting> postings = index.get(term);
+        return postings != null ? postings : new CopyOnWriteArrayList<>();
+    }
+
+    public int getDocumentFrequency(String term) {
+        CopyOnWriteArrayList<Posting> postings = index.get(term);
         return postings != null ? postings.size() : 0;
     }
 
-    /**
-     * Returns total number of indexed documents.
-     */
     public int getTotalDocuments() {
-        return docWordCounts.size();
+        return documents.size();
     }
 
-    /**
-     * Returns total word count for a document.
-     */
-    public int getDocWordCount(Long docId) {
-        return docWordCounts.getOrDefault(docId, 0);
+    public int getDocumentWordCount(Long documentId) {
+        DocumentStats stats = documents.get(documentId);
+        return stats != null ? stats.getWordCount() : 0;
     }
 
-    /**
-     * Returns file name for a document ID.
-     */
-    public String getFileName(Long docId) {
-        return docIdToFileName.get(docId);
+    public String getFileName(Long documentId) {
+        DocumentStats stats = documents.get(documentId);
+        return stats != null ? stats.getFileName() : null;
     }
 
-    /**
-     * Returns set of all document IDs currently indexed.
-     */
-    public Set<Long> getAllDocIds() {
-        return Collections.unmodifiableSet(docWordCounts.keySet());
+    public String getBatchId(Long documentId) {
+        DocumentStats stats = documents.get(documentId);
+        return stats != null ? stats.getBatchId() : null;
     }
 
-    /**
-     * Clears all in-memory inverted index data structures.
-     */
-    public void clear() {
-        index.clear();
-        docWordCounts.clear();
-        docIdToFileName.clear();
+    /** Immutable term-frequency map of a published document, or an empty map. */
+    public Map<String, Integer> getTermFrequencies(Long documentId) {
+        DocumentStats stats = documents.get(documentId);
+        return stats != null ? stats.getTermFrequencies() : Collections.emptyMap();
+    }
+
+    public Set<Long> getAllDocumentIds() {
+        return Collections.unmodifiableSet(documents.keySet());
+    }
+
+    public long getVersion() {
+        return version;
+    }
+
+    /** Immutable per-document statistics held by the index. */
+    private static final class DocumentStats {
+
+        private final String fileName;
+        private final int wordCount;
+        private final String batchId;
+        private final Map<String, Integer> termFrequencies;
+        private final Set<String> terms;
+
+        private DocumentStats(String fileName,
+                              int wordCount,
+                              String batchId,
+                              Map<String, Integer> termFrequencies,
+                              Set<String> terms) {
+            this.fileName = fileName;
+            this.wordCount = wordCount;
+            this.batchId = batchId;
+            this.termFrequencies = termFrequencies;
+            this.terms = terms;
+        }
+
+        private String getFileName() {
+            return fileName;
+        }
+
+        private int getWordCount() {
+            return wordCount;
+        }
+
+        private String getBatchId() {
+            return batchId;
+        }
+
+        private Map<String, Integer> getTermFrequencies() {
+            return termFrequencies;
+        }
+
+        private Set<String> getTerms() {
+            return terms;
+        }
     }
 }

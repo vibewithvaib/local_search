@@ -8,14 +8,29 @@ import java.util.Map;
 public class CosineSimilarityCalculator {
 
     /**
-     * Calculates Cosine Similarity / TF-IDF Vector Relevance Score between Query vector and Document vector.
-     * Score = (Q · D) / ||Q||
+     * Cosine similarity between two TF-IDF vectors: (Q . D) / (||Q|| * ||D||).
      *
-     * @param queryVector Map of term -> TF-IDF score for query
-     * @param docVector   Map of term -> TF-IDF score for document
-     * @return relevance score rounded to 4 decimal places
+     * @param queryVector TF-IDF weights of the query
+     * @param docVector   TF-IDF weights of the document
+     * @return similarity in [0, 1], rounded to 4 decimal places
      */
     public double calculateCosineSimilarity(Map<String, Double> queryVector, Map<String, Double> docVector) {
+        if (queryVector == null || docVector == null || queryVector.isEmpty() || docVector.isEmpty()) {
+            return 0.0;
+        }
+        return calculateCosineSimilarity(queryVector, docVector, magnitude(docVector));
+    }
+
+    /**
+     * Cosine similarity where the document's magnitude is supplied by the caller.
+     *
+     * <p>Useful when the document vector only holds the query terms (all that the dot product needs)
+     * while its full magnitude is computed once from the document's complete term-frequency map and
+     * cached per index version.</p>
+     */
+    public double calculateCosineSimilarity(Map<String, Double> queryVector,
+                                            Map<String, Double> docVector,
+                                            double documentMagnitude) {
         if (queryVector == null || docVector == null || queryVector.isEmpty() || docVector.isEmpty()) {
             return 0.0;
         }
@@ -24,24 +39,30 @@ public class CosineSimilarityCalculator {
         double queryMagnitudeSq = 0.0;
 
         for (Map.Entry<String, Double> entry : queryVector.entrySet()) {
-            String term = entry.getKey();
             double queryWeight = entry.getValue();
             queryMagnitudeSq += queryWeight * queryWeight;
 
-            Double docWeight = docVector.get(term);
+            Double docWeight = docVector.get(entry.getKey());
             if (docWeight != null) {
                 dotProduct += queryWeight * docWeight;
             }
         }
 
-        if (queryMagnitudeSq == 0.0 || dotProduct == 0.0) {
+        if (dotProduct == 0.0 || queryMagnitudeSq == 0.0 || documentMagnitude == 0.0) {
             return 0.0;
         }
 
-        double queryMagnitude = Math.sqrt(queryMagnitudeSq);
-        double score = dotProduct / queryMagnitude;
-
-        // Round to 4 decimal places for clean score output
+        double score = dotProduct / (Math.sqrt(queryMagnitudeSq) * documentMagnitude);
         return Math.round(score * 10000.0) / 10000.0;
+    }
+
+    private double magnitude(Map<String, Double> vector) {
+        double sumOfSquares = 0.0;
+        for (Double weight : vector.values()) {
+            if (weight != null) {
+                sumOfSquares += weight * weight;
+            }
+        }
+        return Math.sqrt(sumOfSquares);
     }
 }
