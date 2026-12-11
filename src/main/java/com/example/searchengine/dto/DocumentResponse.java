@@ -11,6 +11,7 @@ public class DocumentResponse {
     private Long fileSize;
     private Integer wordCount;
     private LocalDateTime indexedAt;
+    private String batchId;
 
     public DocumentResponse() {
     }
@@ -22,6 +23,7 @@ public class DocumentResponse {
         this.fileSize = doc.getFileSize();
         this.wordCount = doc.getWordCount();
         this.indexedAt = doc.getIndexedAt();
+        this.batchId = doc.getBatchId();
     }
 
     public Long getId() {
@@ -70,5 +72,13 @@ public class DocumentResponse {
 
     public void setIndexedAt(LocalDateTime indexedAt) {
         this.indexedAt = indexedAt;
+    }
+
+    public String getBatchId() {
+        return batchId;
+    }
+
+    public void setBatchId(String batchId) {
+        this.batchId = batchId;
     }
 }

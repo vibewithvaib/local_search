@@ -17,6 +17,7 @@ public class SearchController {
 
     /**
      * Executes TF-IDF & Cosine Similarity search over indexed documents.
+     * Only documents from INDEXED batches are returned.
      * GET /api/search?q=redis caching
      * GET /api/search?q=redis caching&limit=5
      */
@@ -24,7 +25,6 @@ public class SearchController {
     public ResponseEntity<SearchResponse> search(
             @RequestParam("q") String query,
             @RequestParam(value = "limit", defaultValue = "10") int limit) {
-        SearchResponse response = searchService.search(query, limit);
-        return ResponseEntity.ok(response);
+        return ResponseEntity.ok(searchService.search(query, limit));
     }
 }

@@ -40,7 +40,13 @@ public class SearchResult implements Comparable<SearchResult> {
 
     @Override
     public int compareTo(SearchResult o) {
-        // Descending order for relevance ranking
-        return Double.compare(o.score, this.score);
+        // Descending by score, then by file name so equal scores rank deterministically.
+        int byScore = Double.compare(o.score, this.score);
+        if (byScore != 0) {
+            return byScore;
+        }
+        String left = this.documentName != null ? this.documentName : "";
+        String right = o.documentName != null ? o.documentName : "";
+        return left.compareTo(right);
     }
 }

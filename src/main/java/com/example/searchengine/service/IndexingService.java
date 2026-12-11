@@ -1,11 +1,13 @@
 package com.example.searchengine.service;
 
+import com.example.searchengine.batch.BatchRegistry;
+import com.example.searchengine.batch.IndexingBatch;
+import com.example.searchengine.batch.IndexingStatus;
+import com.example.searchengine.batch.PublishedDocument;
+import com.example.searchengine.batch.StagedDocument;
 import com.example.searchengine.dto.BenchmarkResponse;
-import com.example.searchengine.dto.IndexingResponse;
-import com.example.searchengine.entity.Document;
 import com.example.searchengine.exception.IndexingException;
 import com.example.searchengine.exception.ResourceNotFoundException;
-import com.example.searchengine.repository.DocumentRepository;
 import com.example.searchengine.search.InvertedIndex;
 import com.example.searchengine.search.Tokenizer;
 import org.slf4j.Logger;
@@ -13,198 +15,352 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.time.LocalDateTime;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+/**
+ * Orchestrates asynchronous, batch-scoped indexing.
+ *
+ * <p>Each submitted file is one independent task on the shared executor. A task only stages its work
+ * (read, tokenise, term frequencies); the batch publishes once, when the last file finishes, and only
+ * if every file succeeded.</p>
+ */
 @Service
 public class IndexingService {
 
     private static final Logger logger = LoggerFactory.getLogger(IndexingService.class);
 
-    private final DocumentRepository documentRepository;
     private final InvertedIndex invertedIndex;
     private final Tokenizer tokenizer;
-    private final ExecutorService defaultExecutorService;
+    private final BatchRegistry batchRegistry;
+    private final BatchPublisher batchPublisher;
+    private final ExecutorService indexingExecutor;
+    private final int threadPoolSize;
+    private final String defaultDocumentsDir;
+    private final String uploadDir;
 
-    @Value("${search.index.documents-dir:./documents}")
-    private String defaultDocumentsDir;
-
-    @Value("${search.index.thread-pool-size:4}")
-    private int configuredThreadPoolSize;
-
-    public IndexingService(DocumentRepository documentRepository,
-                           InvertedIndex invertedIndex,
+    public IndexingService(InvertedIndex invertedIndex,
                            Tokenizer tokenizer,
-                           @Qualifier("indexingExecutorService") ExecutorService defaultExecutorService) {
-        this.documentRepository = documentRepository;
+                           BatchRegistry batchRegistry,
+                           BatchPublisher batchPublisher,
+                           @Qualifier("indexingExecutorService") ExecutorService indexingExecutor,
+                           @Value("${search.index.thread-pool-size:4}") int threadPoolSize,
+                           @Value("${search.index.documents-dir:./documents}") String defaultDocumentsDir,
+                           @Value("${search.index.upload-dir:./uploads}") String uploadDir) {
         this.invertedIndex = invertedIndex;
         this.tokenizer = tokenizer;
-        this.defaultExecutorService = defaultExecutorService;
+        this.batchRegistry = batchRegistry;
+        this.batchPublisher = batchPublisher;
+        this.indexingExecutor = indexingExecutor;
+        this.threadPoolSize = threadPoolSize;
+        this.defaultDocumentsDir = defaultDocumentsDir;
+        this.uploadDir = uploadDir;
     }
 
     /**
-     * Rebuilds search index concurrently using the default configured executor service.
+     * Creates a batch for every {@code .txt} file in the directory and submits it for asynchronous
+     * indexing. Returns immediately with a batch id the caller can poll.
      */
-    public IndexingResponse indexDocuments(String customDirPath) {
-        String targetDirStr = (customDirPath != null && !customDirPath.isBlank()) ? customDirPath : defaultDocumentsDir;
-        long startTime = System.currentTimeMillis();
-
-        List<File> files = scanTextFiles(targetDirStr);
+    public IndexingBatch submitDirectory(String customDirPath) {
+        String targetDir = (customDirPath != null && !customDirPath.isBlank()) ? customDirPath : defaultDocumentsDir;
+        List<File> files = scanTextFiles(targetDir);
         if (files.isEmpty()) {
-            throw new ResourceNotFoundException("No text (.txt) files found in directory: " + targetDirStr);
+            throw new ResourceNotFoundException("No text (.txt) files found in directory: " + targetDir);
+        }
+        return submit(files, "directory:" + targetDir);
+    }
+
+    /**
+     * Stores uploaded files and submits them as one batch.
+     */
+    public IndexingBatch submitUploadedFiles(MultipartFile[] uploads) {
+        if (uploads == null || uploads.length == 0) {
+            throw new IllegalArgumentException("At least one .txt file must be uploaded.");
         }
 
-        // Clear existing in-memory index for a clean rebuild
-        invertedIndex.clear();
+        Path targetDir = Paths.get(uploadDir, UUID.randomUUID().toString());
+        try {
+            Files.createDirectories(targetDir);
+        } catch (IOException e) {
+            throw new IndexingException("Could not create the upload directory", e);
+        }
 
-        int totalWords = executeIndexingWithPool(files, defaultExecutorService);
-
-        long timeTaken = System.currentTimeMillis() - startTime;
-        logger.info("Indexed {} documents ({} total words) in {} ms using {} threads",
-                files.size(), totalWords, timeTaken, configuredThreadPoolSize);
-
-        return new IndexingResponse(
-                "Document indexing completed successfully.",
-                files.size(),
-                totalWords,
-                timeTaken,
-                configuredThreadPoolSize
-        );
+        List<File> files = new ArrayList<>(uploads.length);
+        Set<String> seenNames = new HashSet<>();
+        for (MultipartFile upload : uploads) {
+            if (upload == null || upload.isEmpty()) {
+                throw new IllegalArgumentException("Uploaded files must not be empty.");
+            }
+            String fileName = sanitiseFileName(upload.getOriginalFilename());
+            if (!fileName.toLowerCase(Locale.ROOT).endsWith(".txt")) {
+                throw new IllegalArgumentException("Only .txt files can be indexed: " + fileName);
+            }
+            if (!seenNames.add(fileName)) {
+                throw new IllegalArgumentException("Duplicate file name in this upload: " + fileName);
+            }
+            Path destination = targetDir.resolve(fileName);
+            try {
+                upload.transferTo(destination);
+            } catch (IOException e) {
+                throw new IndexingException("Could not store uploaded file: " + fileName, e);
+            }
+            files.add(destination.toFile());
+        }
+        return submit(files, "upload:" + targetDir.getFileName());
     }
 
     /**
-     * Core concurrent indexing logic. Submits tasks to executor service and awaits completion.
+     * Registers the batch, then submits one independent task per file on the shared executor.
+     * A rejected task is recorded as a failed file immediately, so the batch can still complete.
      */
-    private int executeIndexingWithPool(List<File> files, ExecutorService executorService) {
-        List<Callable<DocumentProcessResult>> tasks = files.stream()
-                .map(file -> (Callable<DocumentProcessResult>) () -> processAndSaveDocument(file))
-                .collect(Collectors.toList());
+    private IndexingBatch submit(List<File> files, String source) {
+        String batchId = UUID.randomUUID().toString();
+        IndexingBatch batch = new IndexingBatch(batchId, source, files, this::finalizeBatch);
+        batchRegistry.register(batch);
+        logger.info("Created indexing batch {} with {} file(s) from {}", batchId, files.size(), source);
 
-        int totalWordCount = 0;
-        try {
-            List<Future<DocumentProcessResult>> futures = executorService.invokeAll(tasks);
-            for (Future<DocumentProcessResult> future : futures) {
-                DocumentProcessResult result = future.get();
-                // Safely update thread-safe inverted index
-                invertedIndex.addDocument(
-                        result.document.getId(),
-                        result.document.getFileName(),
-                        result.termFrequencies,
-                        result.document.getWordCount()
-                );
-                totalWordCount += result.document.getWordCount();
+        for (File file : files) {
+            try {
+                indexingExecutor.execute(() -> processFile(batch, file));
+            } catch (RejectedExecutionException e) {
+                batch.markFileFailed(file.getAbsolutePath(), "Task rejected by the indexing executor: queue is full");
+                batch.fileCompleted();
+                logger.warn("Rejected indexing task for {} in batch {}", file.getName(), batchId);
+            } catch (RuntimeException e) {
+                batch.markFileFailed(file.getAbsolutePath(), "Task submission failed: " + describe(e));
+                batch.fileCompleted();
+                logger.warn("Could not submit indexing task for {} in batch {}", file.getName(), batchId, e);
             }
+        }
+        return batch;
+    }
+
+    /**
+     * Runs on an indexing worker thread. Everything it produces stays staged until the batch publishes.
+     */
+    private void processFile(IndexingBatch batch, File file) {
+        String filePath = file.getAbsolutePath();
+        try {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Interrupted before indexing started");
+            }
+            StagedDocument staged = stage(file);
+            batch.stage(staged);
+            batch.markFileIndexed(filePath, staged.getWordCount());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IndexingException("Indexing process was interrupted", e);
-        } catch (ExecutionException e) {
-            throw new IndexingException("Error processing document during concurrent indexing: " + e.getCause().getMessage(), e);
+            batch.markFileFailed(filePath, "Indexing task was interrupted");
+        } catch (Throwable t) {
+            batch.markFileFailed(filePath, describe(t));
+            logger.warn("Failed to index {} in batch {}: {}", file.getName(), batch.getBatchId(), describe(t));
+        } finally {
+            batch.fileCompleted();
         }
-
-        return totalWordCount;
     }
 
     /**
-     * Processes individual document file: tokenizes, saves/updates MySQL record.
+     * Reads, validates, tokenises and weighs one file without touching shared state.
      */
-    private DocumentProcessResult processAndSaveDocument(File file) throws IOException {
-        String content = Files.readString(file.toPath());
+    private StagedDocument stage(File file) throws IOException, InterruptedException {
+        if (!file.exists()) {
+            throw new IndexingException("File does not exist: " + file.getName());
+        }
+        if (!file.isFile()) {
+            throw new IndexingException("Not a regular file: " + file.getName());
+        }
+        if (!file.canRead()) {
+            throw new IndexingException("File is not readable: " + file.getName());
+        }
+        if (file.length() == 0L) {
+            throw new IndexingException("File is empty: " + file.getName());
+        }
+
+        String content = Files.readString(file.toPath(), StandardCharsets.UTF_8);
         List<String> tokens = tokenizer.tokenize(content);
+        if (tokens.isEmpty()) {
+            throw new IndexingException("File contains no indexable tokens: " + file.getName());
+        }
 
         Map<String, Integer> termFrequencies = new HashMap<>();
         for (String token : tokens) {
-            termFrequencies.put(token, termFrequencies.getOrDefault(token, 0) + 1);
+            termFrequencies.merge(token, 1, Integer::sum);
         }
-
-        String fileName = file.getName();
-        String filePath = file.getAbsolutePath();
-        long fileSize = file.length();
-        int wordCount = tokens.size();
-
-        // Update or insert MySQL document metadata
-        Document doc = documentRepository.findByFileName(fileName)
-                .orElseGet(Document::new);
-
-        doc.setFileName(fileName);
-        doc.setFilePath(filePath);
-        doc.setFileSize(fileSize);
-        doc.setWordCount(wordCount);
-        doc.setIndexedAt(LocalDateTime.now());
-
-        Document savedDoc = documentRepository.save(doc);
-
-        return new DocumentProcessResult(savedDoc, termFrequencies);
+        return new StagedDocument(file.getAbsolutePath(), file.getName(), file.length(), tokens.size(), termFrequencies);
     }
 
     /**
-     * Benchmarks indexing performance across different thread pool sizes (1, 2, 4, 8 threads).
+     * Runs once per batch, on the worker that finished the last file. Publishes only when every file
+     * succeeded; otherwise the whole batch fails and its staged data is discarded.
+     */
+    private void finalizeBatch(IndexingBatch batch) {
+        int totalFiles = batch.getTotalFiles();
+        long indexedFiles = batch.countFiles(IndexingStatus.INDEXED);
+
+        if (indexedFiles != totalFiles) {
+            batch.markFailed(String.format(
+                    "%d of %d file(s) failed, so no document from this batch was published. Failures: %s",
+                    totalFiles - indexedFiles, totalFiles, batch.describeFailure()));
+            logger.warn("Batch {} failed: {}", batch.getBatchId(), batch.getMessage());
+            return;
+        }
+        if (batch.hasDuplicateFileNames()) {
+            batch.markFailed("Batch contains more than one file with the same name, so nothing was published.");
+            logger.warn("Batch {} rejected: duplicate file names", batch.getBatchId());
+            return;
+        }
+
+        try {
+            List<PublishedDocument> published = batchPublisher.publish(batch.getBatchId(), batch.getStagedDocuments());
+            batch.markIndexed(published);
+            logger.info("Batch {} published {} document(s)", batch.getBatchId(), published.size());
+        } catch (RuntimeException e) {
+            batch.markFailed("Failed to publish batch index data: " + describe(e));
+            logger.error("Batch {} could not be published", batch.getBatchId(), e);
+        }
+    }
+
+    /**
+     * Waits for a batch to reach a terminal state. Used at startup and by tests.
+     */
+    public boolean awaitCompletion(IndexingBatch batch, long timeoutMillis) {
+        return batch.awaitCompletion(timeoutMillis, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Benchmarks indexing throughput for 1, 2, 4 and 8 threads.
+     *
+     * <p>The comparison needs pools of different sizes, so each run uses a short-lived pool that is
+     * shut down immediately. Benchmarks build into a throwaway index and write no metadata, so they
+     * never disturb what users can search.</p>
      */
     public BenchmarkResponse runBenchmark(String customDirPath) {
-        String targetDirStr = (customDirPath != null && !customDirPath.isBlank()) ? customDirPath : defaultDocumentsDir;
-        List<File> files = scanTextFiles(targetDirStr);
-
+        String targetDir = (customDirPath != null && !customDirPath.isBlank()) ? customDirPath : defaultDocumentsDir;
+        List<File> files = scanTextFiles(targetDir);
         if (files.isEmpty()) {
-            throw new ResourceNotFoundException("No text (.txt) files found in directory: " + targetDirStr);
+            throw new ResourceNotFoundException("No text (.txt) files found in directory: " + targetDir);
         }
 
         int[] threadCounts = new int[]{1, 2, 4, 8};
-        List<BenchmarkResponse.BenchmarkResult> benchmarkResults = new ArrayList<>();
+        List<BenchmarkResponse.BenchmarkResult> results = new ArrayList<>();
 
         for (int threads : threadCounts) {
-            ExecutorService customExecutor = Executors.newFixedThreadPool(threads);
+            ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                    threads, threads, 0L, TimeUnit.MILLISECONDS,
+                    new LinkedBlockingQueue<>(), runnable -> {
+                        Thread thread = new Thread(runnable, "benchmark-worker-" + threads);
+                        thread.setDaemon(true);
+                        return thread;
+                    });
             try {
-                // Clear index before each run
-                invertedIndex.clear();
-
+                InvertedIndex scratchIndex = new InvertedIndex();
                 long start = System.currentTimeMillis();
-                executeIndexingWithPool(files, customExecutor);
-                long timeTaken = System.currentTimeMillis() - start;
+                List<Callable<StagedDocument>> tasks = files.stream()
+                        .map(file -> (Callable<StagedDocument>) () -> stage(file))
+                        .collect(Collectors.toList());
+                List<Future<StagedDocument>> futures = pool.invokeAll(tasks);
 
-                double docsPerSec = timeTaken > 0 ? (files.size() * 1000.0) / timeTaken : files.size();
-                benchmarkResults.add(new BenchmarkResponse.BenchmarkResult(threads, timeTaken, Math.round(docsPerSec * 10.0) / 10.0));
+                List<PublishedDocument> documents = new ArrayList<>(futures.size());
+                long documentId = 1L;
+                for (Future<StagedDocument> future : futures) {
+                    StagedDocument staged = future.get();
+                    documents.add(new PublishedDocument(documentId++, "benchmark", staged.getFileName(),
+                            staged.getWordCount(), staged.getTermFrequencies()));
+                }
+                scratchIndex.publishDocuments(documents);
+
+                long timeTaken = System.currentTimeMillis() - start;
+                double documentsPerSecond = timeTaken > 0
+                        ? Math.round((files.size() * 1000.0 / timeTaken) * 10.0) / 10.0
+                        : files.size();
+                results.add(new BenchmarkResponse.BenchmarkResult(threads, timeTaken, documentsPerSecond));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IndexingException("Benchmark run was interrupted", e);
+            } catch (ExecutionException e) {
+                throw new IndexingException("Benchmark run failed: " + describe(e.getCause()), e.getCause());
             } finally {
-                customExecutor.shutdown();
+                pool.shutdown();
+                try {
+                    if (!pool.awaitTermination(10, TimeUnit.SECONDS)) {
+                        pool.shutdownNow();
+                    }
+                } catch (InterruptedException e) {
+                    pool.shutdownNow();
+                    Thread.currentThread().interrupt();
+                }
             }
         }
-
-        return new BenchmarkResponse(files.size(), benchmarkResults);
+        return new BenchmarkResponse(files.size(), results);
     }
 
     /**
-     * Utility method to scan directory for text files.
+     * Scans a directory recursively for {@code .txt} files.
      */
-    private List<File> scanTextFiles(String dirPath) {
+    public List<File> scanTextFiles(String dirPath) {
         Path path = Paths.get(dirPath);
         if (!Files.exists(path) || !Files.isDirectory(path)) {
             throw new ResourceNotFoundException("Target directory does not exist or is not a valid folder: " + dirPath);
         }
-
         try (Stream<Path> stream = Files.walk(path)) {
             return stream.filter(Files::isRegularFile)
-                    .filter(p -> p.toString().endsWith(".txt"))
+                    .filter(file -> file.toString().toLowerCase(Locale.ROOT).endsWith(".txt"))
                     .map(Path::toFile)
+                    .sorted()
                     .collect(Collectors.toList());
         } catch (IOException e) {
             throw new IndexingException("Failed to scan directory: " + dirPath, e);
         }
     }
 
-    private static class DocumentProcessResult {
-        final Document document;
-        final Map<String, Integer> termFrequencies;
+    public int getThreadPoolSize() {
+        return threadPoolSize;
+    }
 
-        DocumentProcessResult(Document document, Map<String, Integer> termFrequencies) {
-            this.document = document;
-            this.termFrequencies = termFrequencies;
+    private static String sanitiseFileName(String originalName) {
+        if (originalName == null || originalName.isBlank()) {
+            throw new IllegalArgumentException("Uploaded file must have a name.");
         }
+        try {
+            Path fileName = Paths.get(originalName).getFileName();
+            if (fileName == null) {
+                throw new IllegalArgumentException("Invalid file name: " + originalName);
+            }
+            return fileName.toString();
+        } catch (InvalidPathException e) {
+            throw new IllegalArgumentException("Invalid file name: " + originalName);
+        }
+    }
+
+    private static String describe(Throwable throwable) {
+        if (throwable == null) {
+            return "unknown error";
+        }
+        String detail = throwable.getMessage();
+        return detail == null || detail.isBlank() ? throwable.getClass().getSimpleName() : detail;
     }
 }

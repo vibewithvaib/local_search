@@ -26,6 +26,10 @@ public class Document {
     @Column(name = "indexed_at", nullable = false)
     private LocalDateTime indexedAt;
 
+    /** Batch that published this document. Metadata and index entries share one batch id. */
+    @Column(name = "batch_id", length = 64)
+    private String batchId;
+
     public Document() {
     }
 
@@ -79,6 +83,14 @@ public class Document {
 
     public LocalDateTime getIndexedAt() {
         return indexedAt;
+    }
+
+    public String getBatchId() {
+        return batchId;
+    }
+
+    public void setBatchId(String batchId) {
+        this.batchId = batchId;
     }
 
     public void setIndexedAt(LocalDateTime indexedAt) {
